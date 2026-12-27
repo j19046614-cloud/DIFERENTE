@@ -3,6 +3,8 @@
 DRY_RUN=true                  solo señales (no necesita claves de BingX)
 DRY_RUN=false, SANDBOX=true   órdenes en la demo VST de BingX
 DRY_RUN=false, SANDBOX=false  órdenes con dinero real
+
+SYMBOL=ALL revisa todos los perpetuos USDT (solo señales)
 """
 import logging
 import os
@@ -17,29 +19,38 @@ logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                     format="%(asctime)s %(levelname)s %(message)s")
 
 
+def env(name: str, default: str = "") -> str:
+    """Una variable vacía o con solo espacios cuenta como no definida."""
+    return os.getenv(name, "").strip() or default
+
+
 def env_flag(name: str) -> bool:
     """Activado salvo que ponga 'false': así una errata nunca activa el modo real."""
-    return os.getenv(name, "true").strip().lower() != "false"
+    return env(name, "true").lower() != "false"
 
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-BINGX_API_KEY = os.getenv("BINGX_API_KEY")
-BINGX_API_SECRET = os.getenv("BINGX_API_SECRET")
+TELEGRAM_TOKEN = env("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = env("TELEGRAM_CHAT_ID")
+BINGX_API_KEY = env("BINGX_API_KEY")
+BINGX_API_SECRET = env("BINGX_API_SECRET")
 
-SYMBOL = os.getenv("SYMBOL", "BTC/USDT:USDT")
-TIMEFRAME = os.getenv("TIMEFRAME", "1h")
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
-FAST_MA = int(os.getenv("FAST_MA", "20"))
-SLOW_MA = int(os.getenv("SLOW_MA", "50"))
-LEVERAGE = int(os.getenv("LEVERAGE", "5"))
-MARGIN_USDT = float(os.getenv("MARGIN_USDT", "20"))
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "3"))  # % del precio; 0 = sin stop
+SYMBOL = env("SYMBOL", "BTC/USDT:USDT")
+TIMEFRAME = env("TIMEFRAME", "1h")
+CHECK_INTERVAL = int(env("CHECK_INTERVAL", "60"))
+FAST_MA = int(env("FAST_MA", "20"))
+SLOW_MA = int(env("SLOW_MA", "50"))
+LEVERAGE = int(env("LEVERAGE", "5"))
+MARGIN_USDT = float(env("MARGIN_USDT", "20"))
+STOP_LOSS_PCT = float(env("STOP_LOSS_PCT", "3"))  # % del precio; 0 = sin stop
 SANDBOX = env_flag("SANDBOX")
 DRY_RUN = env_flag("DRY_RUN")
+SCAN_ALL = SYMBOL.upper() == "ALL"
+REFERENCE = "BTC/USDT:USDT"  # marca cuándo ha cerrado una vela nueva
 
 
 def check_config():
+    if SCAN_ALL and not DRY_RUN:
+        raise RuntimeError("SYMBOL=ALL es solo para señales: pon DRY_RUN=true")
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         raise RuntimeError("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID")
     if not DRY_RUN and not (BINGX_API_KEY and BINGX_API_SECRET):
@@ -77,7 +88,7 @@ def build_exchange():
     if SANDBOX and not DRY_RUN:
         exchange.set_sandbox_mode(True)
     exchange.load_markets()
-    if not exchange.market(SYMBOL).get("linear"):
+    if not SCAN_ALL and not exchange.market(SYMBOL).get("linear"):
         raise RuntimeError("SYMBOL debe ser un perpetuo USDT, p. ej. BTC/USDT:USDT")
     return exchange
 
@@ -93,9 +104,9 @@ def prepare_account(exchange):
         exchange.set_leverage(LEVERAGE, SYMBOL, {"side": side})
 
 
-def closed_candles(exchange):
+def closed_candles(exchange, symbol=SYMBOL):
     """Solo velas cerradas: la vela en curso puede dar cruces que luego desaparecen."""
-    candles = exchange.fetch_ohlcv(SYMBOL, TIMEFRAME, limit=SLOW_MA + 5)
+    candles = exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
     duration = exchange.parse_timeframe(TIMEFRAME) * 1000
     now = exchange.milliseconds()
     closed = [c for c in candles if c[0] + duration <= now]
@@ -179,10 +190,72 @@ def process(exchange, last_seen):
     return ts, (get_signal(candles), price)
 
 
+def all_symbols(exchange):
+    exchange.load_markets(True)  # incluye las monedas nuevas
+    return sorted(m["symbol"] for m in exchange.markets.values()
+                  if m.get("swap") and m.get("linear") and m.get("quote") == "USDT"
+                  and m.get("active") is not False)
+
+
+def send_lines(title, lines):
+    """Agrupa las señales en mensajes que quepan en Telegram."""
+    for i in range(0, len(lines), 40):
+        send_telegram(title + "\n" + "\n".join(lines[i:i + 40]))
+        time.sleep(1)
+
+
+def scan(exchange, ts):
+    """Busca cruces en la vela que abrió en ts en todos los pares."""
+    symbols = all_symbols(exchange)
+    lines, skipped = [], 0
+    for symbol in symbols:
+        try:
+            candles = closed_candles(exchange, symbol)
+            if candles[-1][0] != ts:
+                skipped += 1
+                continue
+            signal = get_signal(candles)
+            if signal:
+                emoji = "🟢" if signal == "long" else "🔴"
+                lines.append(f"{emoji} {signal.upper()} {symbol.split(':')[0]}: {candles[-1][4]}")
+        except Exception as e:  # un par con fallos no detiene el resto
+            skipped += 1
+            logging.debug("%s omitido: %s", symbol, e)
+    logging.info("Revisados %d pares | %d señales | %d omitidos",
+                 len(symbols) - skipped, len(lines), skipped)
+    if symbols and skipped == len(symbols):
+        raise RuntimeError("No se pudo revisar ningún par")
+    send_lines(f"📊 Cruces ({TIMEFRAME})", sorted(lines))
+
+
+def run_scanner(exchange):
+    last_seen = closed_candles(exchange, REFERENCE)[-1][0]
+    total = len(all_symbols(exchange))
+    send_telegram(f"🤖 Bot BingX iniciado\nPares: {total} ({TIMEFRAME})\n"
+                  f"Modo: SOLO SEÑALES\nEsperando el cierre de la próxima vela.")
+    logging.info("Bot iniciado | %d pares | %s", total, TIMEFRAME)
+    last_error = None
+    while True:
+        time.sleep(CHECK_INTERVAL)
+        try:
+            ts = closed_candles(exchange, REFERENCE)[-1][0]
+            if ts > last_seen:
+                scan(exchange, ts)
+                last_seen = ts
+            last_error = None
+        except Exception as e:
+            logging.exception("Error en el escaneo")
+            if type(e).__name__ != last_error:
+                last_error = type(e).__name__
+                send_telegram(f"⚠️ Error en el escaneo\n{last_error}: {str(e)[:300]}")
+
+
 def main():
     check_config()
     mode = "SOLO SEÑALES" if DRY_RUN else ("DEMO (VST)" if SANDBOX else "ÓRDENES REALES")
     exchange = build_exchange()
+    if SCAN_ALL:
+        run_scanner(exchange)
     if not DRY_RUN:
         prepare_account(exchange)
 
