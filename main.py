@@ -8,6 +8,7 @@ SYMBOL=ALL revisa todos los perpetuos USDT (solo señales)
 """
 import logging
 import os
+import re
 import sys
 import time
 
@@ -46,6 +47,8 @@ SANDBOX = env_flag("SANDBOX")
 DRY_RUN = env_flag("DRY_RUN")
 SCAN_ALL = SYMBOL.upper() == "ALL"
 REFERENCE = "BTC/USDT:USDT"  # marca cuándo ha cerrado una vela nueva
+# Acciones, materias primas y divisas (NCSK..., NCFX...): cierran en fin de semana
+NOT_CRYPTO = re.compile(r"NC[A-Z]{2}\w*2[A-Z]{3}-")
 
 
 def check_config():
@@ -104,9 +107,23 @@ def prepare_account(exchange):
         exchange.set_leverage(LEVERAGE, SYMBOL, {"side": side})
 
 
+def fetch_candles(exchange, symbol):
+    """Si BingX bloquea la consulta (109429), espera lo que pide y reintenta una vez."""
+    try:
+        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
+    except ccxt.BaseError as e:
+        block = re.search(r"109429.*retry after time:\s*(\d+)", str(e), re.S)
+        if not block:
+            raise
+        wait = max(0, int(block[1]) - exchange.milliseconds()) / 1000 + 5
+        logging.warning("BingX ha bloqueado las velas; reintento en %.0f s", wait)
+        time.sleep(wait)
+        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
+
+
 def closed_candles(exchange, symbol=SYMBOL):
     """Solo velas cerradas: la vela en curso puede dar cruces que luego desaparecen."""
-    candles = exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
+    candles = fetch_candles(exchange, symbol)
     duration = exchange.parse_timeframe(TIMEFRAME) * 1000
     now = exchange.milliseconds()
     closed = [c for c in candles if c[0] + duration <= now]
@@ -194,7 +211,8 @@ def all_symbols(exchange):
     exchange.load_markets(True)  # incluye las monedas nuevas
     return sorted(m["symbol"] for m in exchange.markets.values()
                   if m.get("swap") and m.get("linear") and m.get("quote") == "USDT"
-                  and m.get("active") is not False)
+                  and m.get("active") and str(m["info"].get("status")) == "1"
+                  and not NOT_CRYPTO.match(m["id"]))
 
 
 def send_lines(title, lines):
@@ -207,7 +225,7 @@ def send_lines(title, lines):
 def scan(exchange, ts):
     """Busca cruces en la vela que abrió en ts en todos los pares."""
     symbols = all_symbols(exchange)
-    lines, skipped = [], 0
+    lines, skipped, error = [], 0, None
     for symbol in symbols:
         try:
             candles = closed_candles(exchange, symbol)
@@ -218,9 +236,13 @@ def scan(exchange, ts):
             if signal:
                 emoji = "🟢" if signal == "long" else "🔴"
                 lines.append(f"{emoji} {signal.upper()} {symbol.split(':')[0]}: {candles[-1][4]}")
-        except Exception as e:  # un par con fallos no detiene el resto
+        except ccxt.BaseError as e:  # un par con fallos no detiene el resto
             skipped += 1
-            logging.debug("%s omitido: %s", symbol, e)
+            error = error or f"{symbol}: {str(e)[:250]}"
+        except Exception:  # p. ej. moneda nueva con poco historial
+            skipped += 1
+    if error:
+        logging.warning("Error de BingX en algún par, p. ej. %s", error)
     logging.info("Revisados %d pares | %d señales | %d omitidos",
                  len(symbols) - skipped, len(lines), skipped)
     if symbols and skipped == len(symbols):
