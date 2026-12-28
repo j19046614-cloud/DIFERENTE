@@ -5,6 +5,9 @@ DRY_RUN=false, SANDBOX=true   órdenes en la demo VST de BingX
 DRY_RUN=false, SANDBOX=false  órdenes con dinero real
 
 SYMBOL=ALL revisa todos los perpetuos USDT (solo señales)
+
+Solo se entra a favor de la media de tendencia (TREND_MA). El cruce contrario
+cierra la posición aunque vaya contra la tendencia.
 """
 import logging
 import os
@@ -36,10 +39,14 @@ BINGX_API_KEY = env("BINGX_API_KEY")
 BINGX_API_SECRET = env("BINGX_API_SECRET")
 
 SYMBOL = env("SYMBOL", "BTC/USDT:USDT")
-TIMEFRAME = env("TIMEFRAME", "1h")
+TIMEFRAME = env("TIMEFRAME", "4h")
 CHECK_INTERVAL = int(env("CHECK_INTERVAL", "60"))
 FAST_MA = int(env("FAST_MA", "20"))
 SLOW_MA = int(env("SLOW_MA", "50"))
+TREND_MA = int(env("TREND_MA", "200"))  # largos solo por encima, cortos por debajo; 0 = sin filtro
+MAX_SIGNALS = int(env("MAX_SIGNALS", "5"))  # SYMBOL=ALL: mejores señales por vela; 0 = todas
+MIN_VOLUME_24H = float(env("MIN_VOLUME_24H", "10000000"))  # SYMBOL=ALL: en USDT; 0 = sin mínimo
+CANDLES = max(SLOW_MA, TREND_MA) + 100  # margen para que el ATR se estabilice
 LEVERAGE = int(env("LEVERAGE", "5"))
 MARGIN_USDT = float(env("MARGIN_USDT", "20"))
 STOP_LOSS_PCT = float(env("STOP_LOSS_PCT", "3"))  # % del precio; 0 = sin stop
@@ -60,6 +67,10 @@ def check_config():
         raise RuntimeError("Con DRY_RUN=false hacen falta las claves de BingX")
     if not 0 < FAST_MA < SLOW_MA:
         raise RuntimeError("FAST_MA debe ser menor que SLOW_MA")
+    if not 0 <= TREND_MA <= 1000:
+        raise RuntimeError("TREND_MA debe estar entre 0 y 1000")
+    if MAX_SIGNALS < 0 or MIN_VOLUME_24H < 0:
+        raise RuntimeError("MAX_SIGNALS y MIN_VOLUME_24H no pueden ser negativos")
     if LEVERAGE < 1 or MARGIN_USDT <= 0:
         raise RuntimeError("LEVERAGE y MARGIN_USDT deben ser positivos")
     if not 0 <= STOP_LOSS_PCT < 100 / LEVERAGE:
@@ -110,7 +121,7 @@ def prepare_account(exchange):
 def fetch_candles(exchange, symbol):
     """Si BingX bloquea la consulta (109429), espera lo que pide y reintenta una vez."""
     try:
-        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
+        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=CANDLES)
     except ccxt.BaseError as e:
         block = re.search(r"109429.*retry after time:\s*(\d+)", str(e), re.S)
         if not block:
@@ -118,7 +129,7 @@ def fetch_candles(exchange, symbol):
         wait = max(0, int(block[1]) - exchange.milliseconds()) / 1000 + 5
         logging.warning("BingX ha bloqueado las velas; reintento en %.0f s", wait)
         time.sleep(wait)
-        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=SLOW_MA + 5)
+        return exchange.fetch_ohlcv(symbol, TIMEFRAME, limit=CANDLES)
 
 
 def closed_candles(exchange, symbol=SYMBOL):
@@ -146,6 +157,29 @@ def get_signal(candles):
     if before >= 0 > now:
         return "short"
     return None
+
+
+def trend_average(candles):
+    return pd.Series([c[4] for c in candles]).rolling(TREND_MA).mean()
+
+
+def with_trend(close, average, signal):
+    """¿El cruce va a favor de la tendencia? Sin historial suficiente (NaN), no."""
+    return bool(close > average if signal == "long" else close < average)
+
+
+def is_entry(candles, signal):
+    return not TREND_MA or with_trend(candles[-1][4], trend_average(candles).iloc[-1], signal)
+
+
+def trend_distance(candles):
+    """Cuántos ATR separan el cierre de la media de tendencia. Menos = cruce más temprano."""
+    high, low, close = (pd.Series([c[i] for c in candles]) for i in (2, 3, 4))
+    previous = close.shift()
+    ranges = pd.concat([high - low, (high - previous).abs(), (low - previous).abs()], axis=1)
+    atr = ranges.max(axis=1).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    gap = abs(close.iloc[-1] - trend_average(candles).iloc[-1])
+    return float(gap / atr) if atr > 0 else float("inf")
 
 
 def open_positions(exchange):
@@ -183,7 +217,8 @@ def open_position(exchange, side):
                   f"Cantidad: {amount}\nPrecio aprox.: {price}\n{stop_text}")
 
 
-def trade(exchange, signal):
+def trade(exchange, signal, entry):
+    """Cierra la posición contraria; abre la nueva solo si el cruce es una entrada."""
     positions = open_positions(exchange)
     opposite = "short" if signal == "long" else "long"
     if opposite in positions:
@@ -195,7 +230,8 @@ def trade(exchange, signal):
         exchange.cancel_all_orders(SYMBOL)  # stops huérfanos de la operación anterior
     except ccxt.BaseError as e:
         logging.warning("No se pudieron cancelar órdenes pendientes: %s", e)
-    open_position(exchange, signal)
+    if entry:
+        open_position(exchange, signal)
 
 
 def process(exchange, last_seen):
@@ -204,7 +240,8 @@ def process(exchange, last_seen):
     ts, price = candles[-1][0], candles[-1][4]
     if ts <= last_seen:
         return last_seen, None
-    return ts, (get_signal(candles), price)
+    signal = get_signal(candles)
+    return ts, (signal, price, bool(signal) and is_entry(candles, signal))
 
 
 def all_symbols(exchange):
@@ -222,10 +259,21 @@ def send_lines(title, lines):
         time.sleep(1)
 
 
-def scan(exchange, ts):
-    """Busca cruces en la vela que abrió en ts en todos los pares."""
+def liquid_symbols(exchange):
+    """(pares con volumen suficiente, volumen de 24 h en USDT de cada par)."""
     symbols = all_symbols(exchange)
-    lines, skipped, error = [], 0, None
+    tickers = exchange.fetch_tickers()
+    volume = {s: float(tickers.get(s, {}).get("quoteVolume") or 0) for s in symbols}
+    liquid = [s for s in symbols if volume[s] >= MIN_VOLUME_24H]
+    if not liquid:
+        raise RuntimeError("Ningún par supera MIN_VOLUME_24H")
+    return liquid, volume
+
+
+def scan(exchange, ts):
+    """Busca cruces en la vela que abrió en ts y envía los mejores."""
+    symbols, volume = liquid_symbols(exchange)
+    found, skipped, error = [], 0, None
     for symbol in symbols:
         try:
             candles = closed_candles(exchange, symbol)
@@ -233,9 +281,9 @@ def scan(exchange, ts):
                 skipped += 1
                 continue
             signal = get_signal(candles)
-            if signal:
-                emoji = "🟢" if signal == "long" else "🔴"
-                lines.append(f"{emoji} {signal.upper()} {symbol.split(':')[0]}: {candles[-1][4]}")
+            if signal and is_entry(candles, signal):
+                distance = trend_distance(candles) if TREND_MA else 0.0
+                found.append((distance, -volume[symbol], symbol, signal, candles[-1][4]))
         except ccxt.BaseError as e:  # un par con fallos no detiene el resto
             skipped += 1
             error = error or f"{symbol}: {str(e)[:250]}"
@@ -244,16 +292,30 @@ def scan(exchange, ts):
     if error:
         logging.warning("Error de BingX en algún par, p. ej. %s", error)
     logging.info("Revisados %d pares | %d señales | %d omitidos",
-                 len(symbols) - skipped, len(lines), skipped)
-    if symbols and skipped == len(symbols):
+                 len(symbols) - skipped, len(found), skipped)
+    if skipped == len(symbols):
         raise RuntimeError("No se pudo revisar ningún par")
-    send_lines(f"📊 Cruces ({TIMEFRAME})", sorted(lines))
+
+    # Primero las más cercanas a la media de tendencia; a igualdad, las de más volumen
+    best = sorted(found)[:MAX_SIGNALS or None]
+    lines = []
+    for distance, negative_volume, symbol, signal, price in best:
+        emoji = "🟢" if signal == "long" else "🔴"
+        detail = f"a {distance:.1f} ATR de la SMA{TREND_MA} | " if TREND_MA else ""
+        lines.append(f"{emoji} {signal.upper()} {symbol.split(':')[0]}: {price}\n"
+                     f"     {detail}vol. 24h {-negative_volume / 1e6:.0f} M")
+    send_lines(f"📊 Mejores cruces ({TIMEFRAME}): {len(best)} de {len(found)}", lines)
+
+
+def filter_text():
+    return f"SMA{TREND_MA}" if TREND_MA else "sin filtro"
 
 
 def run_scanner(exchange):
     last_seen = closed_candles(exchange, REFERENCE)[-1][0]
-    total = len(all_symbols(exchange))
+    total = len(liquid_symbols(exchange)[0])
     send_telegram(f"🤖 Bot BingX iniciado\nPares: {total} ({TIMEFRAME})\n"
+                  f"Filtro de tendencia: {filter_text()}\n"
                   f"Modo: SOLO SEÑALES\nEsperando el cierre de la próxima vela.")
     logging.info("Bot iniciado | %d pares | %s", total, TIMEFRAME)
     last_error = None
@@ -287,7 +349,8 @@ def main():
     fast, slow = moving_averages(candles)
     trend = "alcista" if fast.iloc[-1] > slow.iloc[-1] else "bajista"
     send_telegram(f"🤖 Bot BingX iniciado\nPar: {SYMBOL} ({TIMEFRAME})\nModo: {mode}\n"
-                  f"Tendencia actual: {trend}\nEsperando el próximo cruce.")
+                  f"Tendencia actual: {trend}\nFiltro de tendencia: {filter_text()}\n"
+                  f"Esperando el próximo cruce.")
     logging.info("Bot iniciado | %s | %s | %s", SYMBOL, TIMEFRAME, mode)
 
     last_error = None
@@ -296,12 +359,16 @@ def main():
         try:
             last_seen, result = process(exchange, last_seen)
             if result and result[0]:
-                signal, price = result
-                emoji = "🟢" if signal == "long" else "🔴"
-                send_telegram(f"{emoji} SEÑAL {signal.upper()}\n"
-                              f"Par: {SYMBOL} ({TIMEFRAME})\nCierre: {price}")
+                signal, price, entry = result
+                if entry:
+                    emoji = "🟢" if signal == "long" else "🔴"
+                    title = f"{emoji} SEÑAL {signal.upper()}"
+                else:  # no abre nada, pero sigue siendo la salida de la posición contraria
+                    other = "SHORT" if signal == "long" else "LONG"
+                    title = f"⚪ Cruce contra tendencia: solo salida de {other}"
+                send_telegram(f"{title}\nPar: {SYMBOL} ({TIMEFRAME})\nCierre: {price}")
                 if not DRY_RUN:
-                    trade(exchange, signal)
+                    trade(exchange, signal, entry)
             last_error = None
         except Exception as e:
             logging.exception("Error en el ciclo")

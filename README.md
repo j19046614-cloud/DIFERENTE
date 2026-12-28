@@ -1,12 +1,12 @@
 # Bot de futuros BingX con señales a Telegram
 
-Cruce de medias (20/50 por defecto) sobre velas cerradas. Avisa por Telegram y, si lo activas, opera en BingX.
+Cruce de medias (20/50 por defecto) sobre velas cerradas de 4h, filtrado por la media de 200. Avisa por Telegram y, si lo activas, opera en BingX.
 
 ## Antes de poner dinero real
 
 - **Servidor:** BingX restringe EE. UU., Países Bajos y Singapur, y las regiones de Railway están en esos países. La API puede rechazar las peticiones, y operar así puede incumplir sus condiciones.
 - **España:** la licencia MiCA de BingX EU no cubre futuros. Comprueba en cnmv.es si puedes operar con esta plataforma.
-- **Riesgo:** con apalancamiento puedes perder todo el margen. La estrategia no está probada con datos históricos.
+- **Riesgo:** con apalancamiento puedes perder todo el margen. Las pruebas históricas dan resultados irregulares y no garantizan nada: ejecuta `python backtest.py` antes.
 
 ## 1. Telegram
 1. Habla con `@BotFather`, envía `/newbot` y copia el token.
@@ -43,15 +43,19 @@ Solo la palabra `false` desactiva la protección.
 | Variable | Por defecto | Qué es |
 |---|---|---|
 | SYMBOL | BTC/USDT:USDT | Perpetuo USDT |
-| TIMEFRAME | 1h | Temporalidad de las velas |
+| TIMEFRAME | 4h | Temporalidad de las velas |
 | FAST_MA / SLOW_MA | 20 / 50 | Medias móviles |
+| TREND_MA | 200 | Largos solo por encima de esta media, cortos por debajo; 0 quita el filtro |
+| MAX_SIGNALS | 5 | Con SYMBOL=ALL, señales enviadas por vela; 0 = todas |
+| MIN_VOLUME_24H | 10000000 | Con SYMBOL=ALL, volumen mínimo de 24 h en USDT |
 | LEVERAGE | 5 | Apalancamiento |
 | MARGIN_USDT | 20 | Margen por operación (con x5 = 100 USDT de posición) |
 | STOP_LOSS_PCT | 3 | Stop en % del precio; 0 lo quita |
 | CHECK_INTERVAL | 60 | Segundos entre revisiones |
 
 ## Cómo se comporta
-- Al arrancar no actúa sobre velas pasadas: espera al siguiente cruce (en 1h puede tardar días).
-- Con un cruce cierra la posición contraria y abre la nueva, en margen aislado y con stop loss.
+- Al arrancar no actúa sobre velas pasadas: espera al siguiente cruce (puede tardar días o semanas).
+- Con un cruce cierra la posición contraria. Solo abre la nueva si va a favor de la tendencia, en margen aislado y con stop loss.
+- Con SYMBOL=ALL ordena las señales por cercanía a la media de tendencia. Envía entradas, no avisos de salida: decide tu salida (stop o cruce contrario) al entrar.
 - Si una orden falla, te avisa y **no la reintenta**: revisa BingX.
-- Deja el par solo para el bot: al abrir cancela las órdenes pendientes de ese par.
+- Deja el par solo para el bot: en cada cruce que cambia su posición (o sin posición) cancela las órdenes pendientes de ese par.

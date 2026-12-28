@@ -3,7 +3,8 @@
     python backtest.py                                   BTC, 1h, 2 años
     python backtest.py --symbol ETH/USDT:USDT --days 365
 
-Las medias, el margen, el apalancamiento y el stop salen de las variables de main.py.
+Las medias, el filtro de tendencia, el margen, el apalancamiento y el stop salen de las
+variables de main.py.
 """
 import argparse
 import time
@@ -43,12 +44,16 @@ def download_funding(exchange, symbol, start, end):
     return sorted(rates.items())
 
 
-def simulate(candles, funding, fee, slippage):
-    """Entra en la apertura siguiente al cruce; sale por stop o por cruce contrario."""
+def simulate(candles, funding, fee, slippage, begin=0, filtered=True):
+    """Entra en la apertura siguiente al cruce; sale por stop o por cruce contrario.
+
+    Las velas anteriores a begin solo sirven para calcular las medias.
+    """
     close = pd.Series([c[4] for c in candles])
     diff = (close.rolling(bot.FAST_MA).mean() - close.rolling(bot.SLOW_MA).mean()).tolist()
+    trend = bot.trend_average(candles).tolist() if filtered and bot.TREND_MA else None
     notional = bot.MARGIN_USDT * bot.LEVERAGE
-    trades, position, signal = [], None, None
+    trades, position, signal, entry_ok = [], None, None, False
 
     def close_position(price, ts):
         side, entry, opened = position
@@ -65,7 +70,7 @@ def simulate(candles, funding, fee, slippage):
             if position and position[0] != signal:
                 close_position(open_, ts)
                 position = None
-            if not position:
+            if not position and entry_ok:
                 position = (signal, open_ * (1 + signal * slippage), ts)
         if position and bot.STOP_LOSS_PCT:
             side, entry, _ = position
@@ -75,11 +80,14 @@ def simulate(candles, funding, fee, slippage):
                 close_position(min(open_, stop) if side == 1 else max(open_, stop), ts)
                 position = None
         signal = None
-        if i >= bot.SLOW_MA:
+        if i >= bot.SLOW_MA and ts >= begin:
             if diff[i - 1] <= 0 < diff[i]:
                 signal = 1
             elif diff[i - 1] >= 0 > diff[i]:
                 signal = -1
+        if signal:
+            side_name = "long" if signal == 1 else "short"
+            entry_ok = trend is None or bot.with_trend(last, trend[i], side_name)
     if position:  # lo que quede abierto se valora al último cierre
         close_position(candles[-1][4], candles[-1][0])
     return trades
@@ -102,6 +110,7 @@ def report(title, trades):
     print(f"Operaciones:          {len(trades)}")
     print(f"Ganadoras:            {100 * wins / len(trades):.1f} %")
     print(f"Resultado neto:       {equity:+.2f} USDT")
+    print(f"Media por operación:  {equity / len(trades):+.3f} USDT")
     print(f"  solo largos:        {sum(t['net'] for t in trades if t['side'] == 1):+.2f}")
     print(f"  solo cortos:        {sum(t['net'] for t in trades if t['side'] == -1):+.2f}")
     print(f"Comisiones pagadas:   {sum(t['fees'] for t in trades):.2f} USDT")
@@ -124,26 +133,33 @@ def run():
     end = int(time.time() * 1000)
     start = end - args.days * DAY
     print("Descargando datos...")
-    candles = download(exchange, args.symbol, args.timeframe, start, end)
+    duration = exchange.parse_timeframe(args.timeframe) * 1000
+    warmup = max(bot.SLOW_MA, bot.TREND_MA) * duration
+    history = download(exchange, args.symbol, args.timeframe, start - warmup, end)
+    candles = [c for c in history if c[0] >= start]
     if len(candles) < bot.SLOW_MA + 2:
         raise SystemExit(f"Muy pocas velas: {len(candles)}")
     funding = download_funding(exchange, args.symbol, start, end)
 
-    duration = exchange.parse_timeframe(args.timeframe) * 1000
     covered = (candles[-1][0] - candles[0][0]) / DAY
     expected = (candles[-1][0] - candles[0][0]) // duration + 1
     print(f"\n{args.symbol} {args.timeframe} | medias {bot.FAST_MA}/{bot.SLOW_MA} | "
-          f"x{bot.LEVERAGE}, margen {bot.MARGIN_USDT:g} | stop {bot.STOP_LOSS_PCT:g} %")
+          f"filtro {bot.filter_text()} | x{bot.LEVERAGE}, margen {bot.MARGIN_USDT:g} | "
+          f"stop {bot.STOP_LOSS_PCT:g} %")
     print(f"Datos: {covered:.0f} de {args.days} días pedidos, {len(candles)} velas "
           f"({expected - len(candles)} huecos), {len(funding)} cobros de financiación")
     if covered < args.days * 0.95 or not funding:
         print("AVISO: datos incompletos; el resultado no cubre todo lo pedido.")
 
-    trades = simulate(candles, funding, args.fee / 100, args.slippage / 100)
+    costs = args.fee / 100, args.slippage / 100
+    trades = simulate(history, funding, *costs, begin=start)
     middle = (candles[0][0] + candles[-1][0]) / 2
     report("Todo el periodo", trades)
     report("Primera mitad", [t for t in trades if t["ts"] <= middle])
     report("Segunda mitad", [t for t in trades if t["ts"] > middle])
+    if bot.TREND_MA:
+        report("Comparación: sin filtro de tendencia",
+               simulate(history, funding, *costs, begin=start, filtered=False))
     hold = (candles[-1][4] / candles[0][1] - 1) * 100
     print(f"\nReferencia: el precio se movió {hold:+.1f} % en el periodo.")
     print("Un resultado pasado positivo no garantiza ganancias futuras.")
